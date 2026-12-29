@@ -1,6 +1,6 @@
 import React, { useState, useCallback, useRef, useEffect } from 'react'
 import jsPDF from 'jspdf'
-import html2canvas from 'html2canvas'
+import { toCanvas } from 'html-to-image'
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 const MARKETED_BY_DEFAULT =
@@ -189,44 +189,51 @@ function buildFilename(productName, labelType, ext) {
   return `${name} (${suffix}).${ext}`
 }
 
-// FIX 1 + FIX 2:
-// Render the label to a high-res canvas ONCE, then use that canvas for BOTH
-// the SVG export (embedded as a <image> PNG data URI — universally supported)
-// and the PDF export (same canvas, no re-render).
-// Scale 4× → 1280×1280px raster → razor-sharp at 80×80mm print size (~400 DPI).
+// Render the label to a high-res canvas ONCE, then reuse it for the PNG, SVG and PDF.
+// 10× → 3200×3200px for the 320px label → ~1016 DPI at 80×80mm print size,
+// so the 5px table text stays crisp when printed or zoomed.
+const EXPORT_SCALE = 10
+
 async function renderLabelToCanvas(labelRef) {
-  return html2canvas(labelRef.current, {
-    scale: 4,                    // 4× = 1280px for a 320px element → ~400 DPI at 80mm print
-    useCORS: true,
-    allowTaint: true,
+  // Capture the label itself, not the preview wrapper (which has a shadow + rounded corners)
+  const node = labelRef.current.firstElementChild || labelRef.current
+  // Make sure the Open Sauce One font and logos are fully loaded before rasterising,
+  // otherwise html2canvas can fall back to a system font.
+  if (document.fonts?.ready) await document.fonts.ready
+  await Promise.all([...node.querySelectorAll('img')].map((img) =>
+    img.complete ? Promise.resolve() : new Promise((r) => { img.onload = img.onerror = r })))
+  // html-to-image uses the browser's own layout + text rendering (via SVG foreignObject),
+  // so the export is pixel-identical to the on-screen preview. html2canvas re-implements
+  // text layout and shifted the 5px table text down onto the divider lines.
+  return toCanvas(node, {
+    pixelRatio: EXPORT_SCALE,
+    width: 320,
+    height: 320,
+    canvasWidth: 320,
+    canvasHeight: 320,
     backgroundColor: '#ffffff',
-    logging: false,
-    imageTimeout: 0,
   })
 }
 
-// FIX 2: SVG now embeds the canvas raster as a <image> PNG — no foreignObject,
-// works in every viewer (Illustrator, Chrome, macOS Preview, etc.)
-async function buildSVGBlob(canvas) {
-  const pngDataURI = canvas.toDataURL('image/png')
+const canvasToPNGBlob = (canvas) =>
+  new Promise((resolve, reject) =>
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG encoding failed'))), 'image/png'))
+
+// SVG embeds the lossless high-res PNG. No `crisp-edges` hint — that made viewers
+// scale with nearest-neighbour, which looked jagged/pixelated.
+async function buildSVGBlob(pngDataURI) {
   const svg = `<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="320" height="320" viewBox="0 0 320 320">
-  <image x="0" y="0" width="320" height="320" xlink:href="${pngDataURI}" image-rendering="crisp-edges"/>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="80mm" height="80mm" viewBox="0 0 320 320">
+  <image x="0" y="0" width="320" height="320" preserveAspectRatio="none" xlink:href="${pngDataURI}"/>
 </svg>`
   return new Blob([svg], { type: 'image/svg+xml;charset=utf-8' })
 }
 
-// FIX 1: High-quality PDF — use the 4× canvas directly, JPEG at 95% quality
-async function buildPDFBlob(canvas) {
-  // Convert canvas → JPEG at 95% quality (sharper than PNG→PDF pipeline)
-  const imgData = canvas.toDataURL('image/jpeg', 0.95)
-  const pdf = new jsPDF({
-    orientation: 'portrait',
-    unit: 'mm',
-    format: [80, 80],
-    compress: false,
-  })
-  pdf.addImage(imgData, 'JPEG', 0, 0, 80, 80, undefined, 'FAST')
+// PDF uses the same lossless PNG (previously JPEG, which blurred the tiny text
+// and added compression artefacts around the letters).
+async function buildPDFBlob(pngDataURI) {
+  const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: [80, 80], compress: true })
+  pdf.addImage(pngDataURI, 'PNG', 0, 0, 80, 80, undefined, 'FAST')
   return new Blob([pdf.output('arraybuffer')], { type: 'application/pdf' })
 }
 
@@ -242,16 +249,20 @@ function downloadBlob(blob, filename) {
 async function runExport(labelRef, productName, labelType, accessToken) {
   const svgFilename = buildFilename(productName, labelType, 'svg')
   const pdfFilename = buildFilename(productName, labelType, 'pdf')
+  const pngFilename = buildFilename(productName, labelType, 'png')
 
-  // Render once at 4×, reuse for both exports
-  const canvas = await renderLabelToCanvas(labelRef)
+  // Render once at high res, reuse for all exports
+  const canvas     = await renderLabelToCanvas(labelRef)
+  const pngDataURI = canvas.toDataURL('image/png')
 
-  const [svgBlob, pdfBlob] = await Promise.all([
-    buildSVGBlob(canvas),
-    buildPDFBlob(canvas),
+  const [pngBlob, svgBlob, pdfBlob] = await Promise.all([
+    canvasToPNGBlob(canvas),
+    buildSVGBlob(pngDataURI),
+    buildPDFBlob(pngDataURI),
   ])
 
   // Local downloads
+  downloadBlob(pngBlob, pngFilename)
   downloadBlob(svgBlob, svgFilename)
   downloadBlob(pdfBlob, pdfFilename)
 
@@ -259,6 +270,7 @@ async function runExport(labelRef, productName, labelType, accessToken) {
   if (!accessToken) return null
   const { folderId, folderPath } = await ensureLabelFolder(productName, accessToken)
   await Promise.all([
+    uploadToDrive(pngBlob, pngFilename, 'image/png',       folderId, accessToken),
     uploadToDrive(svgBlob, svgFilename, 'image/svg+xml',   folderId, accessToken),
     uploadToDrive(pdfBlob, pdfFilename, 'application/pdf', folderId, accessToken),
   ])
@@ -461,17 +473,11 @@ function DimensionField({ label, value, onChange, placeholder='e.g. 120 × 120',
 // ─── Label components ─────────────────────────────────────────────────────────
 function LabelRow({ label, value, isLast=false }) {
   return (
-    <div>
-      <div style={{ display:'flex', alignItems:'flex-start', paddingTop:0, paddingBottom:3 }}>
-        <div style={{ width:80, minWidth:80, fontSize:5, fontWeight:600, color:'#757575', lineHeight:1.5, fontFamily:F, paddingRight:6, flexShrink:0 }}>{label}</div>
-        <div style={{ flex:1, fontSize:5, fontWeight:400, color:'#757575', lineHeight:1.5, fontFamily:F }}>{value}</div>
-      </div>
-      {!isLast && (
-        <>
-        <div style={{ height:0.5, background:'#FFFFFF', paddingTop:3 }} />
-        <div style={{ height:0.5, background:'#EEEEEE' }} />
-        </>
-      )}
+    // Matches Figma: 3px padding above and below the text, 0.5px #EEEEEE divider
+    // at the bottom — so text sits centred between the divider lines.
+    <div style={{ display:'flex', alignItems:'flex-start', paddingTop:3, paddingBottom:3, borderBottom: isLast ? 'none' : '0.5px solid #EEEEEE' }}>
+      <div style={{ width:80, minWidth:80, fontSize:5, fontWeight:600, color:'#757575', lineHeight:1.5, fontFamily:F, paddingRight:6, flexShrink:0 }}>{label}</div>
+      <div style={{ flex:1, fontSize:5, fontWeight:400, color:'#757575', lineHeight:1.5, fontFamily:F }}>{value}</div>
     </div>
   )
 }
@@ -539,7 +545,7 @@ function OuterLabel({ data }) {
       </div>
       <div style={{ flex:1, overflow:'hidden', minHeight:0 }}>
         {rows.map(({ label, value }) => <LabelRow key={label} label={label} value={value} isLast={false} />)}
-        <div><div style={{ paddingTop:3, paddingBottom:3 }}><span style={{ fontSize:5, fontWeight:600, color:'#757575', fontFamily:F }}>NOT FOR RETAIL SALE</span></div></div>
+        <div><div style={{ paddingTop:3, paddingBottom:3, lineHeight:1.5 }}><span style={{ fontSize:5, fontWeight:600, color:'#757575', fontFamily:F }}>NOT FOR RETAIL SALE</span></div></div>
       </div>
       <LogoBar />
     </div>
@@ -670,7 +676,7 @@ export default function App() {
 
   const exportButtonLabel = exporting
     ? (user ? 'Exporting & uploading…' : 'Exporting…')
-    : (user ? 'Export + Upload to Drive' : 'Export SVG + PDF')
+    : (user ? 'Export + Upload to Drive' : 'Export PNG + SVG + PDF')
 
   return (
     <div className="flex h-screen overflow-hidden bg-[#F5F5F0]" style={{ fontFamily: F }}>
