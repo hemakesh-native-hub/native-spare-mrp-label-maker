@@ -205,13 +205,19 @@ async function renderLabelToCanvas(labelRef) {
   // html-to-image uses the browser's own layout + text rendering (via SVG foreignObject),
   // so the export is pixel-identical to the on-screen preview. html2canvas re-implements
   // text layout and shifted the 5px table text down onto the divider lines.
+  //
+  // The label is laid out at full export size via CSS zoom (not scaled up afterwards).
+  // Browsers round anything thinner than 1px — like the 0.5px table dividers — up to
+  // a whole pixel at layout size, so scaling a 320px render made the lines 2× too thick.
+  const size = 320 * EXPORT_SCALE
   return toCanvas(node, {
-    pixelRatio: EXPORT_SCALE,
-    width: 320,
-    height: 320,
-    canvasWidth: 320,
-    canvasHeight: 320,
+    pixelRatio: 1,
+    width: size,
+    height: size,
+    canvasWidth: size,
+    canvasHeight: size,
     backgroundColor: '#ffffff',
+    style: { zoom: String(EXPORT_SCALE), width: '320px', height: '320px' },
   })
 }
 
@@ -465,10 +471,10 @@ function DimensionField({ label, value, onChange, placeholder='e.g. 120 × 120',
 // ─── Label components ─────────────────────────────────────────────────────────
 function LabelRow({ label, value, isLast=false }) {
   return (
-    // 3px padding above and below the text so it sits centred between the divider
-    // lines. Divider is 0.25px #EEEEEE (half the Figma 0.5px, which printed too heavy);
-    // bottom padding gets the other 0.25px so rows stay 14px tall as in Figma.
-    <div style={{ display:'flex', alignItems:'flex-start', paddingTop:3, paddingBottom: isLast ? 3 : 3.25, borderBottom: isLast ? 'none' : '0.25px solid #EEEEEE' }}>
+    // Matches Figma: 3px padding above and below the text, 0.5px #EEEEEE divider
+    // at the bottom — so text sits centred between the divider lines.
+    // (The export renders at 10× zoom so this 0.5px line stays 0.5px — see renderLabelToCanvas.)
+    <div style={{ display:'flex', alignItems:'flex-start', paddingTop:3, paddingBottom:3, borderBottom: isLast ? 'none' : '0.5px solid #EEEEEE' }}>
       <div style={{ width:80, minWidth:80, fontSize:5, fontWeight:600, color:'#757575', lineHeight:1.5, fontFamily:F, paddingRight:6, flexShrink:0 }}>{label}</div>
       <div style={{ flex:1, fontSize:5, fontWeight:400, color:'#757575', lineHeight:1.5, fontFamily:F }}>{value}</div>
     </div>
