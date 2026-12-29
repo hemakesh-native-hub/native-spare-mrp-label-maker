@@ -189,7 +189,7 @@ function buildFilename(productName, labelType, ext) {
   return `${name} (${suffix}).${ext}`
 }
 
-// Render the label to a high-res canvas ONCE, then reuse it for the PNG, SVG and PDF.
+// Render the label to a high-res canvas ONCE, then reuse it for the SVG and PDF.
 // 10× → 3200×3200px for the 320px label → ~1016 DPI at 80×80mm print size,
 // so the 5px table text stays crisp when printed or zoomed.
 const EXPORT_SCALE = 10
@@ -214,10 +214,6 @@ async function renderLabelToCanvas(labelRef) {
     backgroundColor: '#ffffff',
   })
 }
-
-const canvasToPNGBlob = (canvas) =>
-  new Promise((resolve, reject) =>
-    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG encoding failed'))), 'image/png'))
 
 // SVG embeds the lossless high-res PNG. No `crisp-edges` hint — that made viewers
 // scale with nearest-neighbour, which looked jagged/pixelated.
@@ -249,20 +245,17 @@ function downloadBlob(blob, filename) {
 async function runExport(labelRef, productName, labelType, accessToken) {
   const svgFilename = buildFilename(productName, labelType, 'svg')
   const pdfFilename = buildFilename(productName, labelType, 'pdf')
-  const pngFilename = buildFilename(productName, labelType, 'png')
 
   // Render once at high res, reuse for all exports
   const canvas     = await renderLabelToCanvas(labelRef)
   const pngDataURI = canvas.toDataURL('image/png')
 
-  const [pngBlob, svgBlob, pdfBlob] = await Promise.all([
-    canvasToPNGBlob(canvas),
+  const [svgBlob, pdfBlob] = await Promise.all([
     buildSVGBlob(pngDataURI),
     buildPDFBlob(pngDataURI),
   ])
 
   // Local downloads
-  downloadBlob(pngBlob, pngFilename)
   downloadBlob(svgBlob, svgFilename)
   downloadBlob(pdfBlob, pdfFilename)
 
@@ -270,7 +263,6 @@ async function runExport(labelRef, productName, labelType, accessToken) {
   if (!accessToken) return null
   const { folderId, folderPath } = await ensureLabelFolder(productName, accessToken)
   await Promise.all([
-    uploadToDrive(pngBlob, pngFilename, 'image/png',       folderId, accessToken),
     uploadToDrive(svgBlob, svgFilename, 'image/svg+xml',   folderId, accessToken),
     uploadToDrive(pdfBlob, pdfFilename, 'application/pdf', folderId, accessToken),
   ])
@@ -676,7 +668,7 @@ export default function App() {
 
   const exportButtonLabel = exporting
     ? (user ? 'Exporting & uploading…' : 'Exporting…')
-    : (user ? 'Export + Upload to Drive' : 'Export PNG + SVG + PDF')
+    : (user ? 'Export + Upload to Drive' : 'Export SVG + PDF')
 
   return (
     <div className="flex h-screen overflow-hidden bg-[#F5F5F0]" style={{ fontFamily: F }}>
